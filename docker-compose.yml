@@ -1,0 +1,26 @@
+services:
+  node1:
+    build: .
+    ports:
+      - "8080:8080"
+      - "5701:5701"
+    environment:
+      - SERVER_PORT=8080
+      - HAZELCAST_MEMBERS=node1:5701,node2:5701
+    networks:
+      - hazelcast-net
+
+  node2:
+    build: .
+    ports:
+      - "8081:8080"
+      - "5702:5701"
+    environment:
+      - SERVER_PORT=8080
+      - HAZELCAST_MEMBERS=node1:5701,node2:5701
+    networks:
+      - hazelcast-net
+
+networks:
+  hazelcast-net:
+    driver: bridge
