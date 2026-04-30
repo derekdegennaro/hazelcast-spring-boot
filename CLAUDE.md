@@ -1,25 +1,29 @@
 # Hazelcast Spring Boot
 
-A Spring Boot application with an embedded Hazelcast cluster, designed for local multi-node testing via Docker Compose.
+A Spring Boot application where the same Docker image runs as either a Hazelcast cluster **member** or a Hazelcast **client**, controlled by the `HAZELCAST_MODE` environment variable.
 
 ## Architecture
 
-Two Spring Boot instances run in the same Docker Compose network, each with an embedded Hazelcast member. They form a cluster via **TCP-IP discovery** (multicast disabled) using Docker service hostnames (`node1`, `node2`).
+Four services (2 members, 2 clients) run in the same Docker Compose network. Members form a Hazelcast cluster; clients connect to the cluster and serve the REST API.
 
 ```
-┌─────────────────────────────────────────┐
-│          hazelcast-net (bridge)          │
-│                                         │
-│  ┌──────────────┐   ┌──────────────┐   │
-│  │    node1     │   │    node2     │   │
-│  │  :8080 HTTP  │◄──►  :8080 HTTP  │   │
-│  │  :5701 HZ    │   │  :5701 HZ    │   │
-│  └──────────────┘   └──────────────┘   │
-│   (host: 8080)       (host: 8081)       │
-└─────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────┐
+│                hazelcast-net (bridge)                 │
+│                                                       │
+│  ┌─────────────┐  ┌─────────────┐                   │
+│  │   member1   │◄─►   member2   │  Hazelcast cluster │
+│  │  :5701 HZ   │  │  :5701 HZ   │  (no host ports)  │
+│  └──────┬──────┘  └──────┬──────┘                   │
+│         │  cluster data   │                          │
+│  ┌──────┴──────┐  ┌──────┴──────┐                   │
+│  │   client1   │  │   client2   │  REST API clients  │
+│  │  :8080 HTTP │  │  :8080 HTTP │                    │
+│  └─────────────┘  └─────────────┘                    │
+│   (host: 8080)     (host: 8081)                       │
+└──────────────────────────────────────────────────────┘
 ```
 
-**Shared state**: A single `IMap<String, Object>` named `shared-data` is distributed across both members. Data written to either node is readable from the other.
+**Shared state**: A single `IMap<String, Object>` named `shared-data` is distributed across the member cluster. Clients read and write to it transparently — data written via `client1` is readable from `client2`.
 
 ## Project Structure
 
@@ -27,21 +31,22 @@ Two Spring Boot instances run in the same Docker Compose network, each with an e
 hazelcast-spring-boot/
 ├── pom.xml                          # Spring Boot 3.5.x + Hazelcast 5
 ├── Dockerfile                       # Multi-stage build (Maven builder → JRE runtime)
-├── docker-compose.yml               # 2-node cluster definition
+├── docker-compose.yml               # 4-service setup: 2 members + 2 clients
 └── src/main/java/com/example/hazelcast/
     ├── HazelcastSpringBootApplication.java
     ├── config/
-    │   └── HazelcastConfig.java     # TCP-IP discovery, reads HAZELCAST_MEMBERS env var
+    │   └── HazelcastConfig.java     # Conditional member/client config via HAZELCAST_MODE
     └── controller/
         └── DataController.java      # REST API for distributed map operations
 ```
 
 ## Key Design Decisions
 
-- **TCP-IP discovery** over multicast — more explicit and reliable in Docker bridge networks.
-- **`HAZELCAST_MEMBERS` env var** drives member list at runtime; defaults to `127.0.0.1` for local runs outside Docker.
-- **`@Bean` method named `hazelcastMemberConfig()`** (not `hazelcastConfig`) — avoids a Spring Boot 3.5 bean name collision with the `@Configuration` class itself.
+- **Single image, two roles**: `HAZELCAST_MODE=member` (default) starts an embedded Hazelcast member; `HAZELCAST_MODE=client` connects as a Hazelcast client. Spring Boot's `@ConditionalOnProperty` gates the two `HazelcastConfig` inner classes.
+- **TCP-IP discovery** over multicast — more explicit and reliable in Docker bridge networks. `HAZELCAST_MEMBERS` drives both the member peer list (member mode) and the connection address list (client mode).
+- **AWS ECS discovery**: On Fargate, members use the built-in `hazelcast-aws` ECS discovery. Clients also use ECS discovery, but filter to the member ECS service via `service-name` so they connect only to members, not other clients.
 - **Port `5701` fixed** (`portAutoIncrement=false`) so container hostnames resolve predictably.
+- **`@Bean` method named `hazelcastMemberConfig()`** (not `hazelcastConfig`) — avoids a Spring Boot 3.5 bean name collision with the `@Configuration` class itself.
 
 ## REST API
 
@@ -51,9 +56,9 @@ hazelcast-spring-boot/
 | `GET`    | `/api/data/{key}`   | Read a value                       |
 | `GET`    | `/api/data`         | List all entries                   |
 | `DELETE` | `/api/data/{key}`   | Remove a value                     |
-| `GET`    | `/api/cluster`      | Cluster membership and local member|
+| `GET`    | `/api/cluster`      | Cluster membership info            |
 
-Responses include `storedBy` / `respondedBy` fields showing which cluster member handled the request.
+In member mode, responses include `localMember` (the member's address). In client mode, responses include `clientId` (the client's UUID) instead.
 
 ## Build
 
@@ -93,14 +98,17 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 ## Run & Test with Docker Compose
 
 ```bash
-# Start 2-node cluster (builds images if needed)
+# Start 4-service cluster (builds images if needed)
 docker-compose up --build -d
 
-# Verify both nodes formed a cluster (expect memberCount: 2)
-curl http://localhost:8080/api/cluster
-curl http://localhost:8081/api/cluster
+# Verify member cluster formed (exec — members have no host ports)
+docker compose exec member1 curl -sf http://localhost:8080/api/cluster
 
-# Write to node1, read from node2 — proves distributed map works
+# Verify clients connected (expect clientId, memberCount: 2)
+curl http://localhost:8080/api/cluster   # client1
+curl http://localhost:8081/api/cluster   # client2
+
+# Write via client1, read via client2 — proves distributed map works
 curl -X PUT http://localhost:8080/api/data/hello \
   -H 'Content-Type: application/json' \
   -d '"world"'
@@ -120,28 +128,33 @@ Terraform code lives in `terraform/`. It creates:
 | ECR repository | Stores Docker images |
 | VPC + subnets | 2 public (ALB) + 2 private (tasks) across 2 AZs |
 | NAT Gateway | Outbound internet for tasks (ECR pulls, AWS API calls) |
-| ALB | HTTP ingress, forwards port 80 → task port 8080 |
+| ALB | HTTP ingress, forwards port 80 → client tasks on port 8080 |
 | ECS Cluster | Fargate capacity provider, Container Insights enabled |
-| ECS Task Definition | Fargate, `awsvpc` network mode, 512 CPU / 1024 MB default |
-| ECS Service | `desired_count = 2` replicas across private subnets |
+| ECS Member Task Definition | `HAZELCAST_MODE=member`, port 5701 only |
+| ECS Client Task Definition | `HAZELCAST_MODE=client`, port 8080 only |
+| ECS Member Service | 2 replicas, `ecs_members` security group, no ALB |
+| ECS Client Service | 2 replicas, `ecs_clients` security group, behind ALB |
 | IAM roles | Execution role (ECR + CloudWatch); Task role (ECS/EC2 APIs for discovery) |
-| CloudWatch Log Group | `/ecs/hazelcast-spring-boot`, 7-day retention |
-| Security Groups | ALB → tasks on 8080; tasks ↔ tasks on 5701 (self-referencing rule) |
+| CloudWatch Log Group | `/ecs/hazelcast-spring-boot`, stream prefixes `ecs-member` / `ecs-client` |
+| Security Groups | ALB → clients on 8080; members ↔ members on 5701; clients → members on 5701 |
 
 ### Hazelcast Discovery on Fargate
 
-Fargate tasks have dynamic IPs — the Docker Compose TCP-IP discovery with static hostnames does not work. Instead, the **`hazelcast-aws`** plugin is used, which calls the ECS API to enumerate all running tasks in the same cluster and connects to them on port 5701.
+Fargate tasks have dynamic IPs — TCP-IP discovery with static hostnames does not work.
 
-AWS ECS discovery is bundled into the core `hazelcast` jar since version 5.3 (this project uses 5.5.0 via the Spring Boot BOM). **No extra dependency is required.**
+- **Members** use the built-in `hazelcast-aws` ECS discovery to find each other.
+- **Clients** also use `hazelcast-aws` discovery, but filter to the member ECS service via the `service-name` property (`HAZELCAST_AWS_MEMBER_SERVICE_NAME`) so they connect only to member tasks, never to other clients.
 
-`HazelcastConfig` switches between discovery modes based on the `hazelcast.discovery.provider` property:
+AWS ECS discovery is bundled into `com.hazelcast:hazelcast` since version 5.3. **No extra dependency is required.**
 
-| Value | Used when | How set |
+`HazelcastConfig` switches between modes using two `@ConditionalOnProperty` inner classes:
+
+| `HAZELCAST_MODE` | `HAZELCAST_DISCOVERY_PROVIDER` | Behavior |
 |---|---|---|
-| `tcp-ip` (default) | Local / Docker Compose | `application.properties` default |
-| `aws` | ECS Fargate | `HAZELCAST_DISCOVERY_PROVIDER=aws` env var in task definition |
-
-The task definition also sets `HAZELCAST_AWS_REGION` which maps to `hazelcast.aws.region`.
+| `member` (default) | `tcp-ip` (default) | Embedded member, static peer list |
+| `member` | `aws` | Embedded member, ECS discovery |
+| `client` | `tcp-ip` | Client connecting to static addresses |
+| `client` | `aws` | Client connecting via ECS discovery (filtered to member service) |
 
 ### Deploy
 
@@ -158,13 +171,16 @@ aws ecr get-login-password --region us-east-1 \
   | docker login --username AWS --password-stdin $ECR_REPO
 docker buildx build --platform linux/amd64 -t $ECR_REPO:latest --push ..
 
-# 3. Force a new deployment to pull the fresh image
-aws ecs update-service \
-  --cluster hazelcast-spring-boot \
-  --service hazelcast-spring-boot \
-  --force-new-deployment
+# 3. Force new deployments — members first, then clients
+CLUSTER=$(terraform output -raw ecs_cluster_name)
+aws ecs update-service --cluster $CLUSTER \
+  --service $(terraform output -raw ecs_member_service_name) --force-new-deployment
+aws ecs wait services-stable --cluster $CLUSTER \
+  --services $(terraform output -raw ecs_member_service_name)
+aws ecs update-service --cluster $CLUSTER \
+  --service $(terraform output -raw ecs_client_service_name) --force-new-deployment
 
-# 4. Verify the cluster via the ALB
+# 4. Verify the cluster via the ALB (routes to clients)
 ALB=$(terraform output -raw alb_dns_name)
 curl http://$ALB/api/cluster
 ```

@@ -1,23 +1,47 @@
 services:
-  node1:
+  member1:
     build: .
-    ports:
-      - "8080:8080"
-      - "5701:5701"
+    image: hazelcast-spring-boot
     environment:
-      - SERVER_PORT=8080
-      - HAZELCAST_MEMBERS=node1:5701,node2:5701
+      - HAZELCAST_MODE=member
+      - HAZELCAST_MEMBERS=member1:5701,member2:5701
     networks:
       - hazelcast-net
 
-  node2:
+  member2:
     build: .
+    image: hazelcast-spring-boot
+    environment:
+      - HAZELCAST_MODE=member
+      - HAZELCAST_MEMBERS=member1:5701,member2:5701
+    networks:
+      - hazelcast-net
+
+  client1:
+    build: .
+    image: hazelcast-spring-boot
+    ports:
+      - "8080:8080"
+    environment:
+      - HAZELCAST_MODE=client
+      - HAZELCAST_MEMBERS=member1:5701,member2:5701
+    depends_on:
+      - member1
+      - member2
+    networks:
+      - hazelcast-net
+
+  client2:
+    build: .
+    image: hazelcast-spring-boot
     ports:
       - "8081:8080"
-      - "5702:5701"
     environment:
-      - SERVER_PORT=8080
-      - HAZELCAST_MEMBERS=node1:5701,node2:5701
+      - HAZELCAST_MODE=client
+      - HAZELCAST_MEMBERS=member1:5701,member2:5701
+    depends_on:
+      - member1
+      - member2
     networks:
       - hazelcast-net
 

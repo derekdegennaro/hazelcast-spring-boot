@@ -1,7 +1,10 @@
 package com.example.hazelcast.controller;
 
-import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.cluster.Cluster;
+import com.hazelcast.cluster.Member;
+import com.hazelcast.core.HazelcastInstance;
+
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
@@ -13,6 +16,9 @@ import java.util.stream.Collectors;
 @RequestMapping("/api")
 public class DataController {
 
+    @Value("${hazelcast.mode:member}")
+    private String mode;
+
     private static final String MAP_NAME = "shared-data";
 
     private final HazelcastInstance hazelcastInstance;
@@ -23,7 +29,11 @@ public class DataController {
 
     @PutMapping("/data/{key}")
     public Map<String, String> put(@PathVariable String key, @RequestBody String value) {
-        hazelcastInstance.getMap(MAP_NAME).put(key, value);
+        try {
+            hazelcastInstance.getMap(MAP_NAME).put(key, value);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
         return Map.of("key", key, "value", value, "storedBy", localAddress());
     }
 
@@ -58,15 +68,31 @@ public class DataController {
                 .map(m -> m.getAddress().toString())
                 .collect(Collectors.toList());
 
-        return Map.of(
-                "clusterName", hazelcastInstance.getConfig().getClusterName(),
-                "members", memberAddresses,
-                "memberCount", memberAddresses.size(),
-                "localMember", localAddress()
-        );
+        Map<String, Object> response = new HashMap<>();
+        response.put("clusterName", hazelcastInstance.getConfig().getClusterName());
+        response.put("members", memberAddresses);
+        response.put("memberCount", memberAddresses.size());
+
+        if ("member".compareTo(mode) == 0) {
+            Member localMember = cluster.getLocalMember();
+            if (localMember != null) {
+                response.put("localMember", localMember.getAddress().toString());
+            } else {
+                response.put("clientId", hazelcastInstance.getLocalEndpoint().getUuid().toString());
+            }
+        }
+
+        return response;
     }
 
     private String localAddress() {
-        return hazelcastInstance.getCluster().getLocalMember().getAddress().toString();
+        if ("client".compareTo(mode) == 0) {
+            return "client:" + hazelcastInstance.getLocalEndpoint().getUuid().toString();
+        }
+        Member localMember = hazelcastInstance.getCluster().getLocalMember();
+        if (localMember != null) {
+            return localMember.getAddress().toString();
+        }
+        return "unknown";
     }
 }

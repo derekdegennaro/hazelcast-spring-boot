@@ -114,14 +114,52 @@ resource "aws_security_group" "alb" {
   }
 }
 
-# ECS tasks: accept app traffic from ALB, Hazelcast traffic from each other
-resource "aws_security_group" "ecs_tasks" {
-  name        = "${var.app_name}-ecs-tasks"
-  description = "Allow app port from ALB and Hazelcast port between tasks"
+# Hazelcast members: Hazelcast port open to other members and to clients.
+# Ingress rules are separate resources to avoid circular dependency between
+# ecs_members and ecs_clients.
+resource "aws_security_group" "ecs_members" {
+  name        = "${var.app_name}-ecs-members"
+  description = "Hazelcast member tasks: Hazelcast port from members and clients"
+  vpc_id      = aws_vpc.main.id
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+}
+
+# Member-to-member Hazelcast communication (self-referencing)
+resource "aws_security_group_rule" "member_to_member" {
+  type                     = "ingress"
+  description              = "Hazelcast member-to-member discovery and replication"
+  from_port                = var.hazelcast_port
+  to_port                  = var.hazelcast_port
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.ecs_members.id
+  source_security_group_id = aws_security_group.ecs_members.id
+}
+
+# Client-to-member Hazelcast communication
+resource "aws_security_group_rule" "client_to_member" {
+  type                     = "ingress"
+  description              = "Hazelcast client-to-member connection"
+  from_port                = var.hazelcast_port
+  to_port                  = var.hazelcast_port
+  protocol                 = "tcp"
+  security_group_id        = aws_security_group.ecs_members.id
+  source_security_group_id = aws_security_group.ecs_clients.id
+}
+
+# Hazelcast clients: HTTP port open from ALB only
+resource "aws_security_group" "ecs_clients" {
+  name        = "${var.app_name}-ecs-clients"
+  description = "Hazelcast client tasks: HTTP port from ALB"
   vpc_id      = aws_vpc.main.id
 
   ingress {
-    description     = "App port from ALB"
+    description     = "HTTP from ALB"
     from_port       = var.app_port
     to_port         = var.app_port
     protocol        = "tcp"
@@ -134,17 +172,4 @@ resource "aws_security_group" "ecs_tasks" {
     protocol    = "-1"
     cidr_blocks = ["0.0.0.0/0"]
   }
-}
-
-# Self-referencing rule: allows Hazelcast member-to-member communication
-# between tasks that share this security group. Must be a separate resource
-# to avoid a dependency cycle.
-resource "aws_security_group_rule" "hazelcast_intra_cluster" {
-  type                     = "ingress"
-  description              = "Hazelcast member discovery and data replication"
-  from_port                = var.hazelcast_port
-  to_port                  = var.hazelcast_port
-  protocol                 = "tcp"
-  security_group_id        = aws_security_group.ecs_tasks.id
-  source_security_group_id = aws_security_group.ecs_tasks.id
 }

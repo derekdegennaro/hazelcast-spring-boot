@@ -13,9 +13,14 @@ output "ecs_cluster_name" {
   value       = aws_ecs_cluster.main.name
 }
 
-output "ecs_service_name" {
-  description = "Name of the ECS service"
-  value       = aws_ecs_service.app.name
+output "ecs_member_service_name" {
+  description = "Name of the ECS service running Hazelcast members"
+  value       = aws_ecs_service.member.name
+}
+
+output "ecs_client_service_name" {
+  description = "Name of the ECS service running Hazelcast clients (ALB-fronted)"
+  value       = aws_ecs_service.client.name
 }
 
 output "cloudwatch_log_group" {

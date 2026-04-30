@@ -22,10 +22,28 @@ variable "vpc_cidr" {
   default     = "10.0.0.0/16"
 }
 
-variable "desired_count" {
-  description = "Number of ECS task replicas (minimum 2 to test clustering)"
+variable "member_desired_count" {
+  description = "Number of Hazelcast member ECS task replicas (minimum 2 to form a cluster)"
   type        = number
   default     = 2
+}
+
+variable "client_desired_count" {
+  description = "Number of Hazelcast client ECS task replicas"
+  type        = number
+  default     = 2
+}
+
+variable "member_service_name" {
+  description = "ECS service name for Hazelcast members (used for AWS discovery filtering by clients)"
+  type        = string
+  default     = "hazelcast-member"
+}
+
+variable "client_service_name" {
+  description = "ECS service name for Hazelcast clients (ALB-fronted)"
+  type        = string
+  default     = "hazelcast-client"
 }
 
 variable "container_cpu" {
